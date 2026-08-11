@@ -50,6 +50,19 @@ in
       description = "How long to skip a network after it fails to join.";
     };
 
+    blindCooldownSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 600;
+      description = ''
+        How long to skip a network after a *blind* join attempt fails. macOS
+        only reports scan results while associated, so when disconnected the
+        guardian sweeps the whole preferred list blind — most of which is
+        simply somewhere else entirely. Failures there mean much less than a
+        failure on a network we actually saw, so they back off far harder to
+        keep the sweep from running back-to-back forever.
+      '';
+    };
+
     allowLiveHop = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -80,6 +93,7 @@ in
           WIFI_GUARDIAN_SLOW_INTERVAL = toString cfg.slowIntervalSeconds;
           WIFI_GUARDIAN_WEAK_DBM = toString cfg.weakSignalDbm;
           WIFI_GUARDIAN_COOLDOWN_SECS = toString cfg.cooldownSeconds;
+          WIFI_GUARDIAN_BLIND_COOLDOWN_SECS = toString cfg.blindCooldownSeconds;
           WIFI_GUARDIAN_ALLOW_LIVE_HOP = if cfg.allowLiveHop then "1" else "0";
           WIFI_GUARDIAN_LOG = "/Users/${cfg.user}/.local/var/log/wifi-guardian.log";
           WIFI_GUARDIAN_COOLDOWN_FILE = "/Users/${cfg.user}/.local/var/log/wifi-guardian-cooldown.tsv";

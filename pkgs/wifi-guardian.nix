@@ -1,8 +1,8 @@
-{ lib, stdenvNoCC, replaceVars, bash, wifi-keepalive }:
+{ lib, stdenvNoCC, bash }:
 
 stdenvNoCC.mkDerivation {
   pname = "wifi-guardian";
-  version = "1.0.0";
+  version = "1.1.0";
 
   src = ../src;
 
@@ -12,9 +12,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin"
-    install -m755 ${replaceVars ../src/wifi-guardian.sh {
-      keepalive = "${wifi-keepalive}/bin/wifi-keepalive";
-    }} "$out/bin/wifi-guardian"
+    install -m755 wifi-guardian.sh "$out/bin/wifi-guardian"
     runHook postInstall
   '';
 

@@ -1,5 +1,5 @@
 {
-  description = "Adaptive Wi-Fi reconnect daemon for macOS, plus a lid-closed IOKit keepalive";
+  description = "Adaptive Wi-Fi reconnect daemon for macOS";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -13,11 +13,10 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          wifi-keepalive = pkgs.callPackage ./pkgs/wifi-keepalive.nix { };
-          wifi-guardian = pkgs.callPackage ./pkgs/wifi-guardian.nix { inherit wifi-keepalive; };
+          wifi-guardian = pkgs.callPackage ./pkgs/wifi-guardian.nix { };
         in
         {
-          inherit wifi-keepalive wifi-guardian;
+          inherit wifi-guardian;
           default = wifi-guardian;
         });
 
