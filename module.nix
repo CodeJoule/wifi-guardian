@@ -63,6 +63,30 @@ in
       '';
     };
 
+    joinTimeoutSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 45;
+      description = ''
+        Hard cap on a single `networksetup -setairportnetwork` call. That
+        command has no timeout of its own and has been observed blocking for
+        15-17 minutes against an out-of-range SSID, freezing the whole daemon
+        for the duration — it cannot notice a dropped link or retry while
+        stuck. A join that will succeed finishes in about 11 seconds, so
+        anything past this cap is a hang rather than a slow success.
+      '';
+    };
+
+    sweepBudgetSeconds = lib.mkOption {
+      type = lib.types.int;
+      default = 180;
+      description = ''
+        Cap on how long one blind sweep may spend on non-hotspot networks
+        before the hotspot tier gets its turn. Hotspots are still tried last,
+        but a long preferred list of out-of-range APs must not starve the one
+        network actually in range.
+      '';
+    };
+
     allowLiveHop = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -94,6 +118,8 @@ in
           WIFI_GUARDIAN_WEAK_DBM = toString cfg.weakSignalDbm;
           WIFI_GUARDIAN_COOLDOWN_SECS = toString cfg.cooldownSeconds;
           WIFI_GUARDIAN_BLIND_COOLDOWN_SECS = toString cfg.blindCooldownSeconds;
+          WIFI_GUARDIAN_JOIN_TIMEOUT_SECS = toString cfg.joinTimeoutSeconds;
+          WIFI_GUARDIAN_SWEEP_BUDGET_SECS = toString cfg.sweepBudgetSeconds;
           WIFI_GUARDIAN_ALLOW_LIVE_HOP = if cfg.allowLiveHop then "1" else "0";
           WIFI_GUARDIAN_LOG = "/Users/${cfg.user}/.local/var/log/wifi-guardian.log";
           WIFI_GUARDIAN_COOLDOWN_FILE = "/Users/${cfg.user}/.local/var/log/wifi-guardian-cooldown.tsv";

@@ -18,6 +18,22 @@ COOLDOWN_SECS="${WIFI_GUARDIAN_COOLDOWN_SECS:-120}"  # skip a network this long 
 # the list is simply somewhere else entirely. Back those off far harder, or
 # the sweep just runs back-to-back forever burning radio power.
 BLIND_COOLDOWN_SECS="${WIFI_GUARDIAN_BLIND_COOLDOWN_SECS:-600}"
+# `networksetup -setairportnetwork` has no timeout of its own and will sit on a
+# doomed association attempt for as long as the Wi-Fi stack lets it — attempts
+# blocking for 15-17 MINUTES against out-of-range SSIDs have been observed in
+# the wild. Nothing here is async, so one such hang freezes the whole daemon:
+# it cannot notice a dropped link, cannot retry, cannot do anything until the
+# call returns. A join that is going to succeed completes in ~11s (21s
+# end-to-end including verification), so anything past this cap is a hang, not
+# a slow success.
+JOIN_TIMEOUT_SECS="${WIFI_GUARDIAN_JOIN_TIMEOUT_SECS:-45}"
+# Upper bound on how long one blind sweep may spend on non-hotspot networks
+# before handing the hotspot tier its turn. Personal hotspots are deliberately
+# tried last (it saves the phone's battery), but "last" still has to mean
+# "within a few minutes". Unbounded, a long preferred list of out-of-range APs
+# starves the one network that is actually reachable — which is exactly how
+# this Mac spent a night disconnected with the hotspot sitting in range.
+SWEEP_BUDGET_SECS="${WIFI_GUARDIAN_SWEEP_BUDGET_SECS:-180}"
 LOG="${WIFI_GUARDIAN_LOG:-$HOME/.local/var/log/wifi-guardian.log}"
 COOLDOWN_FILE="${WIFI_GUARDIAN_COOLDOWN_FILE:-$HOME/.local/var/log/wifi-guardian-cooldown.tsv}"
 # Case-insensitive extended-regex match for SSIDs that are personal
@@ -32,10 +48,64 @@ SYSTEM_PROFILER="/usr/sbin/system_profiler"
 IPCONFIG="/usr/sbin/ipconfig"
 
 mkdir -p "$(dirname "$LOG")"
-: > "$COOLDOWN_FILE"
+# Carry still-valid cooldowns across restarts rather than truncating. launchd
+# runs this with KeepAlive, and the process does get killed (SIGKILL on system
+# events, among others); wiping backoff state on every respawn meant a restart
+# loop re-attacked the same dead networks from the top of the list forever.
+# Only expired rows are dropped.
+if [[ -f "$COOLDOWN_FILE" ]]; then
+    _now="$(date +%s)"
+    _pruned="$(mktemp)"
+    awk -F'\t' -v now="$_now" 'NF==2 && $2+0 > now' "$COOLDOWN_FILE" > "$_pruned" 2>/dev/null
+    mv "$_pruned" "$COOLDOWN_FILE"
+    unset _now _pruned
+else
+    : > "$COOLDOWN_FILE"
+fi
 
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG"
+}
+
+# Runs "$@", killing it if it exceeds $1 seconds. macOS ships no `timeout(1)`
+# (that is GNU coreutils, which is deliberately not a dependency here), so the
+# watchdog is a plain background subshell. Returns the command's own exit
+# status, or 124 if it had to be killed — same convention as GNU timeout, so
+# callers can tell "failed" from "hung" and treat them differently.
+run_with_timeout() {
+    local secs="$1"; shift
+    local cmd_pid watchdog_pid rc marker
+
+    # A marker file, not the watchdog's liveness, decides whether we timed out.
+    # The watchdog stays alive between its TERM and its KILL, so probing it
+    # would misreport a TERM-killed command (rc 143) as an ordinary failure.
+    marker="$(mktemp)"
+
+    "$@" &
+    cmd_pid=$!
+
+    ( sleep "$secs"
+      kill -0 "$cmd_pid" 2>/dev/null || exit 0
+      printf 'fired' > "$marker"
+      # TERM first so the tool can unwind; KILL only if it ignores that.
+      kill -TERM "$cmd_pid" 2>/dev/null
+      sleep 3
+      kill -KILL "$cmd_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    watchdog_pid=$!
+
+    wait "$cmd_pid" 2>/dev/null
+    rc=$?
+
+    # Command is done either way; retire the watchdog before it can fire late.
+    kill -TERM "$watchdog_pid" 2>/dev/null
+    wait "$watchdog_pid" 2>/dev/null
+
+    if [[ -s "$marker" ]]; then
+        rm -f "$marker"
+        return 124
+    fi
+    rm -f "$marker"
+    return "$rc"
 }
 
 # Prints "SSID\tdBm" for every known-preferred network currently visible,
@@ -160,9 +230,19 @@ current_ssid() {
 # so trusting it makes the caller think a failed join was a success.
 # $2 optionally overrides how long to back this network off on failure.
 connect() {
-    local ssid="$1" cooldown="${2:-$COOLDOWN_SECS}" assoc
+    local ssid="$1" cooldown="${2:-$COOLDOWN_SECS}" assoc join_rc
     log "Attempting to join known network: $ssid"
-    "$NETWORKSETUP" -setairportnetwork "$IFACE" "$ssid" >>"$LOG" 2>&1
+    run_with_timeout "$JOIN_TIMEOUT_SECS" \
+        "$NETWORKSETUP" -setairportnetwork "$IFACE" "$ssid" >>"$LOG" 2>&1
+    join_rc=$?
+    if [[ "$join_rc" -eq 124 ]]; then
+        # Out-of-range SSIDs are the usual cause. Back these off on the long
+        # blind cooldown regardless of which list we came from: a network that
+        # hangs the radio is the most expensive kind of failure to repeat.
+        log "Join to '$ssid' timed out after ${JOIN_TIMEOUT_SECS}s (radio never settled). Cooling down for ${BLIND_COOLDOWN_SECS}s."
+        set_cooldown "$ssid" "$BLIND_COOLDOWN_SECS"
+        return 1
+    fi
     sleep 3
     # Cheap check first: if the link never came up the join definitely failed,
     # and we can skip the ~7s system_profiler call entirely. That matters when
@@ -203,12 +283,22 @@ try_join_list() {
 # Same, but for bare SSIDs with no scan data behind them. `networksetup
 # -setairportnetwork` runs its own scan and join internally, so a network does
 # not have to appear in our scan for this to work — which is the whole point.
+# $1 optionally caps total wall-clock time spent here (0 = uncapped). On
+# hitting the cap this returns 2 rather than 1, so the caller can tell "the
+# whole list genuinely failed" from "we ran out of budget and still have
+# untried networks" — the latter must fall through to the hotspot tier instead
+# of concluding nothing is joinable.
 try_blind_list() {
-    local ssid
+    local budget="${1:-0}" ssid deadline=0
+    [[ "$budget" -gt 0 ]] && deadline=$(( $(date +%s) + budget ))
     while IFS= read -r ssid; do
         [[ -z "$ssid" ]] && continue
         if is_cooling_down "$ssid"; then
             continue
+        fi
+        if [[ "$deadline" -gt 0 && "$(date +%s)" -ge "$deadline" ]]; then
+            log "Preferred-network sweep hit its ${budget}s budget — moving on so the hotspot tier gets a turn."
+            return 2
         fi
         log "Blind-trying preferred network: '$ssid'"
         if connect "$ssid" "$BLIND_COOLDOWN_SECS"; then
@@ -271,10 +361,12 @@ while true; do
             BLIND_ALL="$(preferred_networks)"
             BLIND_PREFERRED="$(echo "$BLIND_ALL" | grep -viE "$HOTSPOT_PATTERN")"
             BLIND_HOTSPOT="$(echo "$BLIND_ALL" | grep -iE "$HOTSPOT_PATTERN")"
-            if [[ -n "$BLIND_PREFERRED" ]] && try_blind_list <<< "$BLIND_PREFERRED"; then
+            # Preferred tier is time-boxed; the hotspot tier is not, because by
+            # the time we reach it it is the only thing left to try.
+            if [[ -n "$BLIND_PREFERRED" ]] && try_blind_list "$SWEEP_BUDGET_SECS" <<< "$BLIND_PREFERRED"; then
                 joined=1
             elif [[ -n "$BLIND_HOTSPOT" ]]; then
-                try_blind_list <<< "$BLIND_HOTSPOT" && joined=1
+                try_blind_list 0 <<< "$BLIND_HOTSPOT" && joined=1
             fi
         fi
 

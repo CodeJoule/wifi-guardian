@@ -2,7 +2,7 @@
 
 stdenvNoCC.mkDerivation {
   pname = "wifi-guardian";
-  version = "1.1.0";
+  version = "1.2.0";
 
   src = ../src;
 
