@@ -1,23 +1,29 @@
-{ lib, stdenvNoCC, bash }:
+{ lib, swiftPackages }:
 
-stdenvNoCC.mkDerivation {
+swiftPackages.stdenv.mkDerivation {
   pname = "wifi-guardian";
-  version = "1.3.0";
+  version = "2.0.0";
 
   src = ../src;
 
+  nativeBuildInputs = [ swiftPackages.swift ];
+
   dontConfigure = true;
-  dontBuild = true;
+
+  buildPhase = ''
+    runHook preBuild
+    swiftc -O -swift-version 5 -framework CoreWLAN main.swift -o wifi-guardian
+    runHook postBuild
+  '';
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/bin"
-    install -m755 wifi-guardian.sh "$out/bin/wifi-guardian"
+    install -Dm755 wifi-guardian "$out/bin/wifi-guardian"
     runHook postInstall
   '';
 
   meta = {
-    description = "Adaptive Wi-Fi reconnect daemon for macOS: prefers known Wi-Fi over a personal hotspot, verifies joins actually took, backs off failed networks, never force-disconnects a working session";
+    description = "Wi-Fi reconnect daemon for macOS that works with the lid closed: directed CoreWLAN scans for saved networks, prefers real Wi-Fi over a personal hotspot, never force-disconnects a working session";
     platforms = lib.platforms.darwin;
     mainProgram = "wifi-guardian";
   };

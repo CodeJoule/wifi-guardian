@@ -26,29 +26,6 @@ in
       description = "Case-insensitive extended-regex matching SSIDs that are personal hotspots. Normally swept last, after every other known network, to spare the phone's battery — except when the last network the Mac actually got onto was itself a hotspot, which means real Wi-Fi is realistically out of range and the hotspot is swept first instead.";
     };
 
-    deferHotspotToMacos = lib.mkOption {
-      type = lib.types.enum [ "auto" "always" "never" ];
-      default = "auto";
-      description = ''
-        Whether to leave dormant personal hotspots to macOS. A hotspot missing
-        from the scan is not out of range, it is asleep: an iPhone tears its
-        AP down once no client is attached, and the only thing that wakes it
-        is Instant Hotspot's BLE poke — which macOS exposes through no CLI and
-        no public framework call. `networksetup` is scan-then-join, so against
-        a sleeping hotspot it can only ever return "Could not find network".
-        macOS itself can wake it, via its AutoHotspotMode preference.
-
-        "auto" reads that preference and stands down from the blind hotspot
-        tier whenever the OS is already set to Automatic, rather than
-        duplicating a job the guardian is strictly worse at. "always" and
-        "never" force the decision; use "never" to restore the old behaviour
-        of blind-sweeping hotspots regardless.
-
-        This governs the blind tier only. A hotspot that appears in a scan is
-        awake and advertising, and the guardian still joins it normally.
-      '';
-    };
-
     fastIntervalSeconds = lib.mkOption {
       type = lib.types.int;
       default = 15;
@@ -73,19 +50,6 @@ in
       description = "How long to skip a network after it fails to join.";
     };
 
-    blindCooldownSeconds = lib.mkOption {
-      type = lib.types.int;
-      default = 600;
-      description = ''
-        How long to skip a network after a *blind* join attempt fails. macOS
-        only reports scan results while associated, so when disconnected the
-        guardian sweeps the whole preferred list blind — most of which is
-        simply somewhere else entirely. Failures there mean much less than a
-        failure on a network we actually saw, so they back off far harder to
-        keep the sweep from running back-to-back forever.
-      '';
-    };
-
     joinTimeoutSeconds = lib.mkOption {
       type = lib.types.int;
       default = 45;
@@ -99,28 +63,15 @@ in
       '';
     };
 
-    sweepBudgetSeconds = lib.mkOption {
-      type = lib.types.int;
-      default = 180;
-      description = ''
-        Cap on how long one blind sweep may spend on non-hotspot networks
-        before the hotspot tier gets its turn. Hotspots are still tried last,
-        but a long preferred list of out-of-range APs must not starve the one
-        network actually in range.
-      '';
-    };
-
     notFoundCooldownSeconds = lib.mkOption {
       type = lib.types.int;
       default = 300;
       description = ''
-        How long to skip a network after `networksetup` reported it as "Could
-        not find network X" — i.e. the SSID was never on the air and no
-        association was ever attempted. That is a much weaker signal than a
-        real join failure: the network is simply somewhere else, and
-        re-probing it costs one cheap scan. Lumping it in with genuine
-        failures is what put every known SSID into a ten-minute lockout at
-        once, leaving the guardian idle while still disconnected.
+        How long to skip a network that a scan found but that had vanished by
+        the time `networksetup` tried to join it ("Could not find network X").
+        No association was attempted, so this is a weaker signal than a real
+        join failure. (Networks a scan simply doesn't find are never cooled
+        down — re-scanning for them is cheap.)
       '';
     };
 
@@ -190,18 +141,15 @@ in
         EnvironmentVariables = {
           WIFI_GUARDIAN_IFACE = cfg.interface;
           WIFI_GUARDIAN_HOTSPOT_PATTERN = cfg.hotspotPattern;
-          WIFI_GUARDIAN_DEFER_HOTSPOT = cfg.deferHotspotToMacos;
           WIFI_GUARDIAN_FAST_INTERVAL = toString cfg.fastIntervalSeconds;
           WIFI_GUARDIAN_SLOW_INTERVAL = toString cfg.slowIntervalSeconds;
           WIFI_GUARDIAN_WEAK_DBM = toString cfg.weakSignalDbm;
           WIFI_GUARDIAN_COOLDOWN_SECS = toString cfg.cooldownSeconds;
-          WIFI_GUARDIAN_BLIND_COOLDOWN_SECS = toString cfg.blindCooldownSeconds;
           WIFI_GUARDIAN_NOTFOUND_COOLDOWN_SECS = toString cfg.notFoundCooldownSeconds;
           WIFI_GUARDIAN_HOTSPOT_NOTFOUND_COOLDOWN_SECS = toString cfg.hotspotNotFoundCooldownSeconds;
           WIFI_GUARDIAN_VERIFY_TIMEOUT_SECS = toString cfg.verifyTimeoutSeconds;
           WIFI_GUARDIAN_COOLDOWN_RESET_CYCLES = toString cfg.cooldownResetCycles;
           WIFI_GUARDIAN_JOIN_TIMEOUT_SECS = toString cfg.joinTimeoutSeconds;
-          WIFI_GUARDIAN_SWEEP_BUDGET_SECS = toString cfg.sweepBudgetSeconds;
           WIFI_GUARDIAN_ALLOW_LIVE_HOP = if cfg.allowLiveHop then "1" else "0";
           WIFI_GUARDIAN_LOG = "/Users/${cfg.user}/.local/var/log/wifi-guardian.log";
           WIFI_GUARDIAN_COOLDOWN_FILE = "/Users/${cfg.user}/.local/var/log/wifi-guardian-cooldown.tsv";

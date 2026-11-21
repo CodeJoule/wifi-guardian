@@ -1,44 +1,39 @@
 # wifi-guardian
 
-An adaptive Wi-Fi reconnect daemon for macOS, built for a laptop that's
-routinely closed in a bag mid-SSH session.
+A Wi-Fi reconnect daemon for macOS, built for a laptop that's routinely
+closed in a bag mid-SSH session. When the Mac drops off Wi-Fi — lid open or
+closed — it rejoins a saved network: real Wi-Fi first, then a personal
+hotspot, and if your iPhone's hotspot is asleep it wakes it with Instant
+Hotspot. It never disconnects a working connection to chase a better one.
 
-Two pieces, running together:
+It's a single Swift binary run as a per-user LaunchAgent.
 
-- **`wifi-guardian`** — a loop that watches the current connection and
-  known-network list, reconnects when disconnected (preferring real Wi-Fi
-  over a personal hotspot), and never force-disconnects an already-working
-  session just to chase something marginally better.
-  It deliberately does *not* chase a sleeping personal hotspot — see below.
-- **`wifi-keepalive`** — a tiny Swift/IOKit binary that declares
-  `kIOPMUserActiveRemote` every 60s, which stops macOS from throttling its
-  own background Wi-Fi scanning/joining while the lid is closed.
+## How it works
 
-## Why
+**Finding networks.** On macOS 27, a process without Location Services
+permission sees every network name as `<redacted>` — in CoreWLAN,
+`system_profiler` and `ipconfig` alike — and a LaunchAgent can't get that
+permission. What still works is a *directed* CoreWLAN scan for one name:
+it returns a result only if that network is on the air. So each cycle scans
+for every saved network by name (about 5s for 14 networks). The scan is
+active, so it works with the lid closed, when macOS stops scanning on its
+own.
 
-`networksetup -getairportnetwork` can report "not associated" on a
-perfectly good connection; `system_profiler SPAirPortDataType` (not
-`airport`, which is gone on modern macOS) and `ipconfig getsummary` are the
-two commands that actually tell the truth here. And disassociating from a
-connection you're already on — even to test something "better" — can sever
-a live SSH/mosh session for the several seconds it takes to fail over. Both
-of those are why this exists instead of a five-line `networksetup` cron job.
+**Waking a sleeping iPhone hotspot.** An iPhone switches its hotspot off
+when nothing is connected, so no scan can find it. The guardian then does
+what the Wi-Fi menu does: it asks `sharingd` (through Sharing.framework's
+private `SFRemoteHotspotSession`) for nearby iPhones on your iCloud account,
+asks the best one to turn its hotspot on, and joins with the name and
+password the phone sends back. This is private API: it's looked up at
+runtime and fails soft if a macOS update changes it.
 
-## What it deliberately doesn't do
+**Joining.** `networksetup -setairportnetwork`, which reuses the password
+macOS already stores. It's run under a timeout (it has been seen hanging for
+17 minutes), and a join only counts once the link actually comes up.
 
-It doesn't try to wake a sleeping personal hotspot. An iPhone tears its AP
-down once no client is attached, so the SSID isn't on the air at all — and
-`networksetup -setairportnetwork` is scan-then-join, so it can only ever
-answer "Could not find network". The one mechanism that *can* wake the phone
-is Instant Hotspot, a BLE poke driven by `sharingd`/`wifid` with no CLI, no
-public framework entry point, and no `airport` binary left to fall back on.
-macOS can do it; this script cannot.
-
-So when macOS's own `AutoHotspotMode` is set to `Automatic`, the guardian
-stands down from the blind hotspot tier entirely rather than burning the
-sweep on joins that are guaranteed to fail. Hotspots that show up in a scan
-are awake and advertising, and still get joined normally. Set
-`deferHotspotToMacos = "never"` to restore the old behaviour.
+**Which network am I on?** macOS won't say. The guardian infers it by
+matching the current channel and signal against a directed scan of each
+saved network.
 
 ## Install (nix-darwin)
 
@@ -70,7 +65,6 @@ reboot or logout.
 | `user` | *(required)* | who the LaunchAgent runs as |
 | `interface` | `en0` | Wi-Fi interface |
 | `hotspotPattern` | `iPhone\|Hotspot` | regex marking SSIDs as last-resort |
-| `deferHotspotToMacos` | `auto` | leave dormant hotspots to macOS Instant Hotspot — `auto` stands down when `AutoHotspotMode` is `Automatic`; `never` restores blind sweeping |
 | `fastIntervalSeconds` | `15` | poll rate while unsettled |
 | `slowIntervalSeconds` | `60` | poll rate once solidly connected |
 | `weakSignalDbm` | `-75` | logged as weak at/below this |
@@ -80,4 +74,4 @@ reboot or logout.
 ## Logs
 
 `~/.local/var/log/wifi-guardian.log` — state changes only; silence means
-steady state. LaunchAgent stdout/stderr land in `/tmp/wifi-guardian.std{out,err}.log`.
+steady state. Rotated to `.log.1` at 5 MB. LaunchAgent stdout/stderr land in `/tmp/wifi-guardian.std{out,err}.log`.
