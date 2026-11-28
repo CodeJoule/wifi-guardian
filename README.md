@@ -2,9 +2,10 @@
 
 A Wi-Fi reconnect daemon for macOS, built for a laptop that's routinely
 closed in a bag mid-SSH session. When the Mac drops off Wi-Fi — lid open or
-closed — it rejoins a saved network: real Wi-Fi first, then a personal
-hotspot, and if your iPhone's hotspot is asleep it wakes it with Instant
-Hotspot. It never disconnects a working connection to chase a better one.
+closed — it rejoins a saved network. It uses real Wi-Fi whenever a saved
+network is in range; only when none is does it fall back to a personal
+hotspot, waking a sleeping iPhone's hotspot with Instant Hotspot. It never
+disconnects a working connection to chase a better one.
 
 It's a single Swift binary run as a per-user LaunchAgent.
 

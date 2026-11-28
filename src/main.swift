@@ -116,21 +116,34 @@ struct RunResult {
 
 /// Runs a tool, killing it if it exceeds `timeout` seconds (TERM, then KILL
 /// three seconds later).
+///
+/// Both pipe ends are closed explicitly before returning. Leaving that to
+/// Foundation leaked one descriptor per call (measured: 100 calls, 100 open
+/// files left); after ~1.5 days the daemon hit its 2560-file limit, no new
+/// pipe could be made, every command's output came back empty, and
+/// linkIsUp() reported "offline" forever.
 func run(_ path: String, _ args: [String], timeout: Int) -> RunResult {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = Pipe()
+    let reader = pipe.fileHandleForReading
+    let writer = pipe.fileHandleForWriting
     p.standardOutput = pipe
     p.standardError = pipe
     do { try p.run() } catch {
+        try? writer.close()
+        try? reader.close()
         return RunResult(status: -1, output: "\(error)", timedOut: false)
     }
+    // The child holds its own copy; ours must go or the read never sees EOF.
+    try? writer.close()
+    defer { try? reader.close() }
 
     let box = OutputBox()
     let readDone = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-        box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+        box.data = reader.readDataToEndOfFile()
         readDone.signal()
     }
 
@@ -443,10 +456,10 @@ func joinInstantHotspot() -> Bool {
 }
 
 /// One reconnect attempt: scan every saved network by name, then join the
-/// best one. Real Wi-Fi first (strongest first), then personal hotspots,
-/// then waking a sleeping iPhone hotspot with Instant Hotspot. When the last
-/// network we got onto was a hotspot, hotspots go first: we're somewhere
-/// real Wi-Fi realistically isn't.
+/// best one. Hotspots, including waking a sleeping iPhone with Instant
+/// Hotspot, are tried only when no saved real Wi-Fi network is in range:
+/// trying one while real Wi-Fi is nearby interrupts macOS's own rejoin of
+/// that network and burns the phone's battery and data.
 func reconnect(_ known: [String]) -> Bool {
     let eligible = known.filter { !isCoolingDown($0) }
     let seen = probeAll(eligible)
@@ -464,7 +477,7 @@ func reconnect(_ known: [String]) -> Bool {
     enum Step { case network(Sighting), instantHotspot }
     let wifiSteps = realWifi.map(Step.network)
     let hotspotSteps = hotspots.map(Step.network) + [.instantHotspot]
-    let steps = isHotspot(lastSuccess) ? hotspotSteps + wifiSteps : wifiSteps + hotspotSteps
+    let steps = wifiSteps.isEmpty ? hotspotSteps : wifiSteps
 
     for step in steps {
         if linkIsUp() {
@@ -489,79 +502,83 @@ log("wifi-guardian started (fast=\(fastInterval)s, slow=\(slowInterval)s, weak<=
 var failedCycles = 0
 var wasUp: Bool?
 
+// Each cycle drains its own autorelease pool: a daemon's endless loop never
+// returns to a run loop that would do it, so Foundation objects would pile up.
 while true {
-    rotateLogIfNeeded()
-    let known = knownNetworks()
-    var next = slowInterval
+    autoreleasepool {
+        rotateLogIfNeeded()
+        let known = knownNetworks()
+        var next = slowInterval
 
-    if !linkIsUp() {
-        next = fastInterval
-        currentGuess = nil
-        if wasUp != false {
-            log("Disconnected from Wi-Fi.")
-            lastLogged.removeAll()
-        }
-        wasUp = false
+        if !linkIsUp() {
+            next = fastInterval
+            currentGuess = nil
+            if wasUp != false {
+                log("Disconnected from Wi-Fi.")
+                lastLogged.removeAll()
+            }
+            wasUp = false
 
-        if reconnect(known) {
-            failedCycles = 0
-            next = slowInterval
-        } else {
-            failedCycles += 1
-            // Backoff must never become the outage: after a few fruitless
-            // cycles, give every network a fresh chance.
-            if failedCycles >= cooldownResetCycles && !cooldowns.isEmpty {
-                log("Still offline after \(failedCycles) cycles — clearing all cooldowns.")
-                cooldowns.removeAll()
-                saveCooldowns()
+            if reconnect(known) {
                 failedCycles = 0
-            }
-        }
-    } else {
-        failedCycles = 0
-        let cur = currentSSID(known)
-        if wasUp != true {
-            log("Connected to '\(cur ?? "unknown")'.")
-            lastLogged.removeAll()
-        }
-        wasUp = true
-
-        // A network we're using works here: never leave it cooling down.
-        if let cur {
-            clearCooldown(cur)
-            recordLastSuccess(cur)
-        }
-
-        let rssi = wifi.rssiValue()
-        let weak = rssi != 0 && rssi <= weakDbm
-        logOnChange("weak", weak ? "Signal on '\(cur ?? "unknown")' is weak (\(rssi) dBm)." : "")
-
-        // Switching away from a working connection drops it for 5-15s and can
-        // kill an SSH/mosh session, so live hops are opt-in.
-        if isHotspot(cur) {
-            let realWifi = probeAll(known.filter { !isHotspot($0) && !isCoolingDown($0) })
-                .filter { $0.rssi >= minJoinDbm }
-                .sorted { $0.rssi > $1.rssi }
-            if let best = realWifi.first {
-                if allowLiveHop {
-                    log("On hotspot '\(cur!)' but '\(best.ssid)' is in range — switching (live hop enabled).")
-                    _ = join(best)
-                } else {
-                    logOnChange("hop", "On hotspot '\(cur!)'; '\(best.ssid)' is also in range. Not switching live (would drop your session).")
-                }
+                next = slowInterval
             } else {
-                logOnChange("hop", "")
+                failedCycles += 1
+                // Backoff must never become the outage: after a few fruitless
+                // cycles, give every network a fresh chance.
+                if failedCycles >= cooldownResetCycles && !cooldowns.isEmpty {
+                    log("Still offline after \(failedCycles) cycles — clearing all cooldowns.")
+                    cooldowns.removeAll()
+                    saveCooldowns()
+                    failedCycles = 0
+                }
             }
-        } else if weak && allowLiveHop {
-            let better = probeAll(known.filter { $0 != cur && !isHotspot($0) && !isCoolingDown($0) })
-                .filter { $0.rssi > rssi + hopMarginDbm }
-                .sorted { $0.rssi > $1.rssi }
-            if let best = better.first {
-                log("Hopping: '\(best.ssid)' (\(best.rssi) dBm) is much stronger than '\(cur ?? "unknown")' (\(rssi) dBm).")
-                _ = join(best)
+        } else {
+            failedCycles = 0
+            let cur = currentSSID(known)
+            if wasUp != true {
+                log("Connected to '\(cur ?? "unknown")'.")
+                lastLogged.removeAll()
+            }
+            wasUp = true
+
+            // A network we're using works here: never leave it cooling down.
+            if let cur {
+                clearCooldown(cur)
+                recordLastSuccess(cur)
+            }
+
+            let rssi = wifi.rssiValue()
+            let weak = rssi != 0 && rssi <= weakDbm
+            logOnChange("weak", weak ? "Signal on '\(cur ?? "unknown")' is weak (\(rssi) dBm)." : "")
+
+            // Switching away from a working connection drops it for 5-15s and can
+            // kill an SSH/mosh session, so live hops are opt-in.
+            if isHotspot(cur) {
+                let realWifi = probeAll(known.filter { !isHotspot($0) && !isCoolingDown($0) })
+                    .filter { $0.rssi >= minJoinDbm }
+                    .sorted { $0.rssi > $1.rssi }
+                if let best = realWifi.first {
+                    if allowLiveHop {
+                        log("On hotspot '\(cur!)' but '\(best.ssid)' is in range — switching (live hop enabled).")
+                        _ = join(best)
+                    } else {
+                        logOnChange("hop", "On hotspot '\(cur!)'; '\(best.ssid)' is also in range. Not switching live (would drop your session).")
+                    }
+                } else {
+                    logOnChange("hop", "")
+                }
+            } else if weak && allowLiveHop {
+                let better = probeAll(known.filter { $0 != cur && !isHotspot($0) && !isCoolingDown($0) })
+                    .filter { $0.rssi > rssi + hopMarginDbm }
+                    .sorted { $0.rssi > $1.rssi }
+                if let best = better.first {
+                    log("Hopping: '\(best.ssid)' (\(best.rssi) dBm) is much stronger than '\(cur ?? "unknown")' (\(rssi) dBm).")
+                    _ = join(best)
+                }
             }
         }
-    }
 
-    sleep(UInt32(next))
+        sleep(UInt32(next))
+    }
 }
