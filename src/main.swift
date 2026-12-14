@@ -492,6 +492,162 @@ func reconnect(_ known: [String]) -> Bool {
     return false
 }
 
+// MARK: - Captive portals
+//
+// A captive portal leaves the Wi-Fi link up while blocking the internet, so
+// linkIsUp() alone calls it "connected". Each connected cycle asks Apple's
+// captive-portal probe URL — the same one macOS uses — whether we are really
+// online. The first time a network turns out to be captive, the guardian saves
+// everything needed to automate that portal's sign-in later: the redirect
+// chain, every response header, the page as Safari gets it, the page as
+// macOS's sign-in popup gets it (some portals answer that one with WISPr
+// auto-login XML), the page's scripts and frames, and an index of its forms.
+// It only reads (GETs what a browser would load) and never submits anything.
+
+let portalDir = envString("PORTAL_DIR", "\(home)/.local/var/log/wifi-guardian-portals")
+let maxPortalCaptures = envInt("MAX_PORTAL_CAPTURES", 100)
+let curl = "/usr/bin/curl"
+let probeURL = envString("PROBE_URL", "http://captive.apple.com/hotspot-detect.html")
+let cnaUserAgent = "CaptiveNetworkSupport-491.0.1 wispr"
+let safariUserAgent: String = {
+    let plist = NSDictionary(contentsOfFile: "/Applications/Safari.app/Contents/Info.plist")
+    let v = plist?["CFBundleShortVersionString"] as? String ?? "26.0"
+    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(v) Safari/605.1.15"
+}()
+
+enum Internet { case online, captive, offline }
+
+func checkInternet() -> Internet {
+    let r = run(curl, ["-sS", "-m", "10", "-H", "Cache-Control: no-cache", "-A", cnaUserAgent, probeURL], timeout: 15)
+    if r.status != 0 { return .offline }
+    return r.output.contains("<TITLE>Success</TITLE>") ? .online : .captive
+}
+
+func fileSafe(_ s: String) -> String {
+    String(s.map { $0.isLetter || $0.isNumber || "._-".contains($0) ? $0 : "_" })
+}
+
+let captureStampFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd'T'HHmmss"
+    return f
+}()
+
+/// All `attr="…"` values of the given tags, e.g. every <script src>.
+func attributeValues(_ html: String, tags: String, attr: String) -> [String] {
+    let pattern = "<(?:\(tags))\\b[^>]*?\\s\(attr)\\s*=\\s*[\"']([^\"']+)[\"']"
+    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+    let ns = html as NSString
+    return re.matches(in: html, range: NSRange(location: 0, length: ns.length)).map {
+        ns.substring(with: $0.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+    }
+}
+
+/// The raw opening tags of every form control, for a quick read of what a portal asks for.
+func formTags(_ html: String) -> [String] {
+    guard let re = try? NSRegularExpression(pattern: "<(?:form|input|button|select|textarea)\\b[^>]*>",
+                                            options: [.caseInsensitive]) else { return [] }
+    let ns = html as NSString
+    return re.matches(in: html, range: NSRange(location: 0, length: ns.length)).map {
+        ns.substring(with: $0.range).replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+/// Fetches a URL the way the portal's page would, following redirects.
+/// Returns the final URL, or nil on failure.
+func fetch(_ url: String, to file: String, headers: String, jar: String, userAgent: String) -> (url: String, code: String)? {
+    let r = run(curl, ["-sS", "-L", "-k", "--max-redirs", "15", "-m", "30", "--max-filesize", "5000000",
+                       "-A", userAgent, "-b", jar, "-c", jar, "-D", headers, "-o", file,
+                       "-w", "\n%{url_effective}\t%{http_code}", url], timeout: 40)
+    guard let last = r.output.split(separator: "\n").last else { return nil }
+    let parts = last.split(separator: "\t")
+    guard r.status == 0, parts.count == 2 else { return nil }
+    return (String(parts[0]), String(parts[1]))
+}
+
+func prunePortalCaptures() {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: portalDir) else { return }
+    for old in names.sorted().dropLast(maxPortalCaptures) {
+        try? fm.removeItem(atPath: "\(portalDir)/\(old)")
+    }
+}
+
+func capturePortal(ssid: String?) {
+    let fm = FileManager.default
+    let dir = "\(portalDir)/\(captureStampFormatter.string(from: Date()))-\(fileSafe(ssid ?? "unknown"))"
+    let assets = "\(dir)/assets"
+    try? fm.createDirectory(atPath: assets, withIntermediateDirectories: true)
+    let jar = "\(dir)/cookies.txt"
+    var info = ["network: \(ssid ?? "unknown")", "captured: \(Date())", "probe: \(probeURL)"]
+
+    let summary = run(ipconfig, ["getsummary", ifaceName], timeout: 10).output
+    for line in summary.split(separator: "\n") where line.contains("Router") || line.contains("domain_name_server") {
+        info.append("ipconfig: \(line.trimmingCharacters(in: .whitespaces))")
+    }
+
+    // What macOS's sign-in popup sees: no redirects followed, so the portal's
+    // first answer (often a 302, sometimes WISPr XML) is kept as-is.
+    _ = run(curl, ["-sS", "-k", "-m", "20", "-A", cnaUserAgent, "-b", jar, "-c", jar,
+                   "-D", "\(dir)/cna.headers", "-o", "\(dir)/cna.html", probeURL], timeout: 25)
+
+    // What Safari sees, through every redirect. page.headers holds each hop.
+    guard let page = fetch(probeURL, to: "\(dir)/page.html", headers: "\(dir)/page.headers",
+                           jar: jar, userAgent: safariUserAgent) else {
+        info.append("page: fetch failed")
+        try? (info.joined(separator: "\n") + "\n").write(toFile: "\(dir)/info.txt", atomically: true, encoding: .utf8)
+        log("Captive portal on '\(ssid ?? "unknown")': could not load the login page; partial capture in \(dir)")
+        return
+    }
+    info.append("page: \(page.url) (HTTP \(page.code))")
+    for file in ["cna.html", "page.html"] {
+        if let text = try? String(contentsOfFile: "\(dir)/\(file)", encoding: .utf8), text.contains("WISPAccessGatewayParam") {
+            info.append("wispr: YES — this portal offers WISPr auto-login (see \(file))")
+            break
+        }
+    }
+
+    // The page's scripts and frames — what a browser loads next, and where
+    // portals usually keep the real form. One level of frames deep.
+    var queue: [(html: String, base: String, depth: Int)] = []
+    if let html = try? String(contentsOfFile: "\(dir)/page.html", encoding: .utf8) {
+        queue.append((html, page.url, 0))
+        info.append("")
+        info.append("forms on page.html:")
+        info.append(contentsOf: formTags(html).map { "  \($0)" })
+    }
+    var seen = Set<String>()
+    var n = 0
+    while !queue.isEmpty && n < 30 {
+        let item = queue.removeFirst()
+        let frames = attributeValues(item.html, tags: "iframe|frame", attr: "src")
+        let scripts = attributeValues(item.html, tags: "script", attr: "src")
+        for ref in frames + scripts {
+            guard n < 30, let abs = URL(string: ref, relativeTo: URL(string: item.base))?.absoluteString,
+                  abs.hasPrefix("http"), seen.insert(abs).inserted else { continue }
+            n += 1
+            let name = String(format: "%02d-", n) + fileSafe(URL(string: abs)?.lastPathComponent ?? "file")
+            guard let got = fetch(abs, to: "\(assets)/\(name)", headers: "\(assets)/\(name).headers",
+                                  jar: jar, userAgent: safariUserAgent) else {
+                info.append("asset \(name): FAILED \(abs)")
+                continue
+            }
+            info.append("asset \(name): \(got.url) (HTTP \(got.code))")
+            if frames.contains(ref), item.depth < 1,
+               let html = try? String(contentsOfFile: "\(assets)/\(name)", encoding: .utf8) {
+                queue.append((html, got.url, item.depth + 1))
+                info.append("forms in \(name):")
+                info.append(contentsOf: formTags(html).map { "  \($0)" })
+            }
+        }
+    }
+
+    try? (info.joined(separator: "\n") + "\n").write(toFile: "\(dir)/info.txt", atomically: true, encoding: .utf8)
+    log("Captive portal on '\(ssid ?? "unknown")': saved the login page to \(dir)")
+    prunePortalCaptures()
+}
+
 // MARK: - Main loop
 
 let logDir = (logPath as NSString).deletingLastPathComponent
@@ -501,6 +657,7 @@ log("wifi-guardian started (fast=\(fastInterval)s, slow=\(slowInterval)s, weak<=
 
 var failedCycles = 0
 var wasUp: Bool?
+var internet: Internet?
 
 // Each cycle drains its own autorelease pool: a daemon's endless loop never
 // returns to a run loop that would do it, so Foundation objects would pile up.
@@ -513,6 +670,7 @@ while true {
         if !linkIsUp() {
             next = fastInterval
             currentGuess = nil
+            internet = nil  // a rejoin starts a new portal session
             if wasUp != false {
                 log("Disconnected from Wi-Fi.")
                 lastLogged.removeAll()
@@ -547,6 +705,21 @@ while true {
                 clearCooldown(cur)
                 recordLastSuccess(cur)
             }
+
+            let net = checkInternet()
+            if net != internet {
+                switch net {
+                case .captive:
+                    log("'\(cur ?? "unknown")' is behind a captive portal — saving its login page.")
+                    capturePortal(ssid: cur)
+                case .online:
+                    if internet == .captive { log("Past the captive portal on '\(cur ?? "unknown")' — internet works.") }
+                case .offline:
+                    log("Wi-Fi is up on '\(cur ?? "unknown")' but the internet is unreachable.")
+                }
+                internet = net
+            }
+            if net != .online { next = fastInterval }
 
             let rssi = wifi.rssiValue()
             let weak = rssi != 0 && rssi <= weakDbm

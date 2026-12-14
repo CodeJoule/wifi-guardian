@@ -36,6 +36,16 @@ macOS already stores. It's run under a timeout (it has been seen hanging for
 matching the current channel and signal against a directed scan of each
 saved network.
 
+**Captive portals.** A login portal (coffee shop, hotel, airport) leaves the
+Wi-Fi link up but blocks the internet. While connected, the guardian checks
+Apple's captive-portal URL each cycle, as macOS does. The first time a network
+turns out to be captive, it saves the portal to
+`~/.local/var/log/wifi-guardian-portals/<time>-<network>/`: the redirect chain
+and headers, the page as Safari and as macOS's sign-in popup see it, its
+scripts and frames, cookies, and an `info.txt` index of every form field and
+whether the portal offers WISPr auto-login. It only loads what a browser
+would; it never submits a form. The newest 100 captures are kept.
+
 ## Install (nix-darwin)
 
 ```nix
