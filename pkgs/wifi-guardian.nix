@@ -2,7 +2,7 @@
 
 swiftPackages.stdenv.mkDerivation {
   pname = "wifi-guardian";
-  version = "2.2.0";
+  version = "2.2.1";
 
   src = ../src;
 

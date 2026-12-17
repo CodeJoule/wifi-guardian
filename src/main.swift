@@ -503,6 +503,12 @@ func reconnect(_ known: [String]) -> Bool {
 // macOS's sign-in popup gets it (some portals answer that one with WISPr
 // auto-login XML), the page's scripts and frames, and an index of its forms.
 // It only reads (GETs what a browser would load) and never submits anything.
+//
+// Some portals don't answer the probe at all: they block its DNS name or drop
+// the connection until you sign in. So when the link is up but the probe
+// fails outright, the guardian logs why and still looks for a login page:
+// Apple's second probe URL, then the router's own web page. A folder is kept
+// only if one of them answered.
 
 let portalDir = envString("PORTAL_DIR", "\(home)/.local/var/log/wifi-guardian-portals")
 let maxPortalCaptures = envInt("MAX_PORTAL_CAPTURES", 100)
@@ -515,12 +521,27 @@ let safariUserAgent: String = {
     return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(v) Safari/605.1.15"
 }()
 
+let altProbeURL = envString("ALT_PROBE_URL", "http://www.apple.com/library/test/success.html")
+
 enum Internet { case online, captive, offline }
 
-func checkInternet() -> Internet {
+/// Whether we're online, behind a portal, or cut off — and, when cut off,
+/// curl's own reason (DNS failure, timeout, refused…).
+func checkInternet() -> (state: Internet, reason: String) {
     let r = run(curl, ["-sS", "-m", "10", "-H", "Cache-Control: no-cache", "-A", cnaUserAgent, probeURL], timeout: 15)
-    if r.status != 0 { return .offline }
-    return r.output.contains("<TITLE>Success</TITLE>") ? .online : .captive
+    if r.status != 0 {
+        let why = r.timedOut ? "timed out"
+            : r.output.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        return (.offline, why.isEmpty ? "curl exit \(r.status)" : why)
+    }
+    return (r.output.contains("<TITLE>Success</TITLE>") ? .online : .captive, "")
+}
+
+/// The router's address on our interface, from DHCP.
+func routerIP() -> String? {
+    let r = run(ipconfig, ["getoption", ifaceName, "router"], timeout: 10)
+    let ip = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.status == 0 && !ip.isEmpty ? ip : nil
 }
 
 func fileSafe(_ s: String) -> String {
@@ -574,13 +595,18 @@ func prunePortalCaptures() {
     }
 }
 
-func capturePortal(ssid: String?) {
+/// Saves the portal's login page. `probeFailure` is set when the probe got no
+/// answer at all: then other start pages are tried, and nothing is kept if
+/// none of them answers either. Returns whether a page was saved.
+@discardableResult
+func capturePortal(ssid: String?, probeFailure: String? = nil) -> Bool {
     let fm = FileManager.default
     let dir = "\(portalDir)/\(captureStampFormatter.string(from: Date()))-\(fileSafe(ssid ?? "unknown"))"
     let assets = "\(dir)/assets"
     try? fm.createDirectory(atPath: assets, withIntermediateDirectories: true)
     let jar = "\(dir)/cookies.txt"
     var info = ["network: \(ssid ?? "unknown")", "captured: \(Date())", "probe: \(probeURL)"]
+    if let probeFailure { info.append("probe failed: \(probeFailure)") }
 
     let summary = run(ipconfig, ["getsummary", ifaceName], timeout: 10).output
     for line in summary.split(separator: "\n") where line.contains("Router") || line.contains("domain_name_server") {
@@ -593,12 +619,32 @@ func capturePortal(ssid: String?) {
                    "-D", "\(dir)/cna.headers", "-o", "\(dir)/cna.html", probeURL], timeout: 25)
 
     // What Safari sees, through every redirect. page.headers holds each hop.
-    guard let page = fetch(probeURL, to: "\(dir)/page.html", headers: "\(dir)/page.headers",
-                           jar: jar, userAgent: safariUserAgent) else {
+    // When the probe itself got no answer, try other ways in.
+    var starts = [probeURL]
+    if probeFailure != nil {
+        starts.append(altProbeURL)
+        if let router = routerIP() { starts.append("http://\(router)/") }
+    }
+    var page: (url: String, code: String)?
+    for start in starts {
+        if let got = fetch(start, to: "\(dir)/page.html", headers: "\(dir)/page.headers",
+                           jar: jar, userAgent: safariUserAgent) {
+            page = got
+            info.append("start: \(start)")
+            break
+        }
+        info.append("start: \(start) — no answer")
+    }
+    guard let page else {
+        if probeFailure != nil {
+            try? fm.removeItem(atPath: dir)
+            log("No login page found on '\(ssid ?? "unknown")' (tried \(starts.joined(separator: ", "))).")
+            return false
+        }
         info.append("page: fetch failed")
         try? (info.joined(separator: "\n") + "\n").write(toFile: "\(dir)/info.txt", atomically: true, encoding: .utf8)
         log("Captive portal on '\(ssid ?? "unknown")': could not load the login page; partial capture in \(dir)")
-        return
+        return false
     }
     info.append("page: \(page.url) (HTTP \(page.code))")
     for file in ["cna.html", "page.html"] {
@@ -646,6 +692,7 @@ func capturePortal(ssid: String?) {
     try? (info.joined(separator: "\n") + "\n").write(toFile: "\(dir)/info.txt", atomically: true, encoding: .utf8)
     log("Captive portal on '\(ssid ?? "unknown")': saved the login page to \(dir)")
     prunePortalCaptures()
+    return true
 }
 
 // MARK: - Main loop
@@ -706,7 +753,7 @@ while true {
                 recordLastSuccess(cur)
             }
 
-            let net = checkInternet()
+            let (net, why) = checkInternet()
             if net != internet {
                 switch net {
                 case .captive:
@@ -715,7 +762,8 @@ while true {
                 case .online:
                     if internet == .captive { log("Past the captive portal on '\(cur ?? "unknown")' — internet works.") }
                 case .offline:
-                    log("Wi-Fi is up on '\(cur ?? "unknown")' but the internet is unreachable.")
+                    log("Wi-Fi is up on '\(cur ?? "unknown")' but the internet is unreachable (\(why)). Looking for a login page.")
+                    capturePortal(ssid: cur, probeFailure: why)
                 }
                 internet = net
             }

@@ -46,6 +46,12 @@ scripts and frames, cookies, and an `info.txt` index of every form field and
 whether the portal offers WISPr auto-login. It only loads what a browser
 would; it never submits a form. The newest 100 captures are kept.
 
+Some portals block the check outright instead of answering it. When the link
+is up but the check gets no answer, the guardian logs curl's reason (DNS
+failure, timeout, refused) and still looks for a login page: Apple's second
+check URL, then the router's own web page. It keeps a capture only if one
+of them answers.
+
 ## Install (nix-darwin)
 
 ```nix
